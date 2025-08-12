@@ -249,17 +249,64 @@ class DouYinCrawler(AbstractCrawler):
             "[DouYinCrawler.get_creators_and_videos] Begin get douyin creators"
         )
         for user_id in config.DY_CREATOR_ID_LIST:
+            # 获取创作者信息（用于获取昵称）
             creator_info: Dict = await self.dy_client.get_user_info(user_id)
+            creator_nickname = "unknown"
+            
             if creator_info:
-                await douyin_store.save_creator(user_id, creator=creator_info)
+                utils.logger.info(f"[DouYinCrawler.get_creators_and_videos] 获取到创作者信息: {creator_info}")
+                
+                # 尝试从不同的字段获取昵称
+                user_data = creator_info.get("user", {})
+                if user_data:
+                    creator_nickname = user_data.get("nickname") or user_data.get("unique_id") or "unknown"
+                else:
+                    creator_nickname = creator_info.get("nickname") or creator_info.get("unique_id") or "unknown"
+                
+                # 清理文件名中的非法字符
+                creator_nickname = self.clean_filename(creator_nickname)
+                utils.logger.info(f"[DouYinCrawler.get_creators_and_videos] 使用昵称: {creator_nickname}")
+                
+                if not config.ENABLE_GET_VIDEO_IDS_ONLY:
+                    # 只有在非仅获取ID模式下才保存创作者信息
+                    await douyin_store.save_creator(user_id, creator=creator_info)
 
             # Get all video information of the creator
+            # 根据配置决定是否获取详细信息
+            callback = None if config.ENABLE_GET_VIDEO_IDS_ONLY else self.fetch_creator_video_detail
             all_video_list = await self.dy_client.get_all_user_aweme_posts(
-                sec_user_id=user_id, callback=self.fetch_creator_video_detail
+                sec_user_id=user_id, callback=callback
             )
 
             video_ids = [video_item.get("aweme_id") for video_item in all_video_list]
-            await self.batch_get_note_comments(video_ids)
+            
+            if config.ENABLE_GET_VIDEO_IDS_ONLY:
+                # 根据数据库去重
+                unique_video_ids = await self.filter_existing_video_ids(video_ids)
+                
+                # 使用博主昵称命名文件，确保文件名安全
+                safe_nickname = self.clean_filename(creator_nickname)
+                output_file = f"{safe_nickname}_video_ids.txt"
+                
+                # 写入去重后的视频ID列表到文件
+                with open(output_file, "w", encoding="utf-8") as f:
+                    for video_id in unique_video_ids:
+                        f.write(f"{video_id}\n")
+                
+                # 直接更新配置文件中的DY_SPECIFIED_ID_LIST
+                await self.update_dy_config_with_video_ids(unique_video_ids, creator_nickname)
+                
+                utils.logger.info(
+                    f"[DouYinCrawler.get_creators_and_videos] 博主: {creator_nickname}, "
+                    f"总视频数: {len(video_ids)}, 去重后: {len(unique_video_ids)}, "
+                    f"已保存到文件: {output_file}, 已更新配置文件"
+                )
+                
+                # 返回处理结果，避免继续执行后续流程
+                return
+            else:
+                # 原有的评论获取流程
+                await self.batch_get_note_comments(video_ids)
 
     async def fetch_creator_video_detail(self, video_list: List[Dict]):
         """
@@ -373,6 +420,143 @@ class DouYinCrawler(AbstractCrawler):
             chromium = playwright.chromium
             return await self.launch_browser(
                 chromium, playwright_proxy, user_agent, headless
+            )
+
+    def clean_filename(self, filename: str) -> str:
+        """
+        清理文件名中的非法字符
+        Args:
+            filename: 原始文件名
+        Returns:
+            清理后的文件名
+        """
+        import re
+        # 移除或替换文件名中的非法字符
+        illegal_chars = r'[<>:"/\\|?*]'
+        cleaned = re.sub(illegal_chars, '_', filename)
+        # 移除首尾空格和点号
+        cleaned = cleaned.strip('. ')
+        # 限制文件名长度
+        if len(cleaned) > 50:
+            cleaned = cleaned[:50]
+        return cleaned if cleaned else "unknown"
+
+    async def filter_existing_video_ids(self, video_ids: List[str]) -> List[str]:
+        """
+        根据数据库过滤已存在的视频ID
+        Args:
+            video_ids: 视频ID列表
+        Returns:
+            去重后的视频ID列表（不在数据库中的视频ID）
+        """
+        if not video_ids:
+            return []
+        
+        # 如果不是数据库存储模式，直接返回原始列表
+        if config.SAVE_DATA_OPTION not in ["db", "sqlite"]:
+            utils.logger.info("[DouYinCrawler.filter_existing_video_ids] 非数据库存储模式，跳过去重")
+            return video_ids
+        
+        try:
+            from store.douyin.douyin_store_sql import query_content_by_content_id
+            from var import media_crawler_db_var
+            
+            # 检查数据库连接是否已初始化
+            try:
+                db_conn = media_crawler_db_var.get()
+                if db_conn is None:
+                    utils.logger.warning("[DouYinCrawler.filter_existing_video_ids] 数据库连接未初始化，跳过去重")
+                    return video_ids
+            except LookupError:
+                utils.logger.warning("[DouYinCrawler.filter_existing_video_ids] 数据库上下文变量未设置，跳过去重")
+                return video_ids
+            
+            unique_video_ids = []
+            existing_count = 0
+            
+            utils.logger.info(f"[DouYinCrawler.filter_existing_video_ids] 开始检查 {len(video_ids)} 个视频ID")
+            
+            for video_id in video_ids:
+                # 查询数据库中是否已存在该视频ID
+                existing_content = await query_content_by_content_id(video_id)
+                if not existing_content:
+                    unique_video_ids.append(video_id)
+                else:
+                    existing_count += 1
+            
+            utils.logger.info(
+                f"[DouYinCrawler.filter_existing_video_ids] 去重完成: "
+                f"总数 {len(video_ids)}, 已存在 {existing_count}, 新增 {len(unique_video_ids)}"
+            )
+            
+            return unique_video_ids
+        except Exception as e:
+            utils.logger.warning(f"[DouYinCrawler.filter_existing_video_ids] 数据库查询失败，返回原始列表: {e}")
+            return video_ids
+
+    async def update_dy_config_with_video_ids(self, video_ids: List[str], creator_nickname: str) -> None:
+        """
+        更新dy_config.py文件中的DY_SPECIFIED_ID_LIST
+        Args:
+            video_ids: 去重后的视频ID列表
+            creator_nickname: 创作者昵称（用于注释）
+        """
+        try:
+            import os
+            config_file_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 
+                                          "config", "dy_config.py")
+            
+            if not os.path.exists(config_file_path):
+                utils.logger.warning(f"[DouYinCrawler.update_dy_config_with_video_ids] 配置文件不存在: {config_file_path}")
+                return
+            
+            # 读取原始配置文件
+            with open(config_file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            
+            # 构建新的视频ID列表字符串
+            if video_ids:
+                video_ids_str = ",\n    ".join([f'"{vid}"' for vid in video_ids])
+                from datetime import datetime
+                current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                new_list_content = f'''DY_SPECIFIED_ID_LIST = [
+    {video_ids_str},
+    # 来自博主: {creator_nickname} (共{len(video_ids)}个视频ID)
+    # 最后更新: {current_time}
+]'''
+            else:
+                from datetime import datetime
+                current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                new_list_content = f'''DY_SPECIFIED_ID_LIST = [
+    # 来自博主: {creator_nickname} (无新视频ID)
+    # 最后更新: {current_time}
+]'''
+            
+            # 使用正则表达式替换DY_SPECIFIED_ID_LIST
+            import re
+            pattern = r'DY_SPECIFIED_ID_LIST\s*=\s*\[[^\]]*\]'
+            
+            if re.search(pattern, content, re.DOTALL):
+                new_content = re.sub(pattern, new_list_content, content, flags=re.DOTALL)
+                
+                # 写入更新后的配置文件
+                with open(config_file_path, "w", encoding="utf-8") as f:
+                    f.write(new_content)
+                
+                utils.logger.info(
+                    f"[DouYinCrawler.update_dy_config_with_video_ids] "
+                    f"已更新配置文件，添加 {len(video_ids)} 个视频ID"
+                )
+            else:
+                utils.logger.warning(
+                    f"[DouYinCrawler.update_dy_config_with_video_ids] "
+                    f"未找到DY_SPECIFIED_ID_LIST配置项"
+                )
+                
+        except Exception as e:
+            utils.logger.error(
+                f"[DouYinCrawler.update_dy_config_with_video_ids] "
+                f"更新配置文件失败: {e}"
             )
 
     async def close(self) -> None:

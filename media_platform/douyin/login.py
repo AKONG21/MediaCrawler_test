@@ -11,6 +11,8 @@
 
 import asyncio
 import functools
+import os
+import re
 import sys
 from typing import Optional
 
@@ -23,6 +25,7 @@ import config
 from base.base_crawler import AbstractLogin
 from cache.cache_factory import CacheFactory
 from tools import utils
+from tools.crawler_util import convert_cookies
 
 
 class DouYinLogin(AbstractLogin):
@@ -47,13 +50,14 @@ class DouYinLogin(AbstractLogin):
             滑块中间页面的验证准确率不太OK... 如果没有特俗要求，建议不开抖音登录，或者使用cookies登录
         """
 
-        # popup login dialog
-        await self.popup_login_dialog()
-
         # select login type
         if config.LOGIN_TYPE == "qrcode":
+            # popup login dialog
+            await self.popup_login_dialog()
             await self.login_by_qrcode()
         elif config.LOGIN_TYPE == "phone":
+            # popup login dialog
+            await self.popup_login_dialog()
             await self.login_by_mobile()
         elif config.LOGIN_TYPE == "cookie":
             await self.login_by_cookies()
@@ -85,16 +89,21 @@ class DouYinLogin(AbstractLogin):
         current_cookie = await self.browser_context.cookies()
         _, cookie_dict = utils.convert_cookies(current_cookie)
 
+        # 检查登录状态
         for page in self.browser_context.pages:
             try:
                 local_storage = await page.evaluate("() => window.localStorage")
                 if local_storage.get("HasUserLogin", "") == "1":
+                    # 登录成功后保存Cookie到配置文件
+                    await self.save_cookies_to_config()
                     return True
             except Exception as e:
                 # utils.logger.warn(f"[DouYinLogin] check_login_state waring: {e}")
                 await asyncio.sleep(0.1)
 
-        if cookie_dict.get("LOGIN_STATUS") == "1":
+        if cookie_dict.get("LOGIN_STATUS") == "1" or cookie_dict.get("sessionid"):
+            # 登录成功后保存Cookie到配置文件
+            await self.save_cookies_to_config()
             return True
 
         return False
@@ -253,6 +262,50 @@ class DouYinLogin(AbstractLogin):
             await self.context_page.mouse.move(x + track, 0, steps=move_step)
             x += track
         await self.context_page.mouse.up()
+
+    async def save_cookies_to_config(self):
+        """保存当前抖音相关的Cookie到配置文件"""
+        try:
+            # 获取所有Cookie
+            all_cookies = await self.browser_context.cookies()
+            
+            # 只保留抖音相关的Cookie
+            douyin_cookies = [cookie for cookie in all_cookies 
+                             if '.douyin.com' in cookie.get('domain', '') or 
+                                'douyin.com' in cookie.get('domain', '')]
+            
+            cookie_str, _ = convert_cookies(douyin_cookies)
+            
+            if cookie_str:
+                config_path = "config/base_config.py"
+                
+                # 读取配置文件内容
+                if os.path.exists(config_path):
+                    with open(config_path, 'r', encoding='utf-8') as file:
+                        content = file.read()
+                    
+                    # 使用正则表达式替换COOKIES值
+                    pattern = r'COOKIES = ".*?"'
+                    new_cookies_line = f'COOKIES = "{cookie_str}"'
+                    
+                    if re.search(pattern, content):
+                        # 如果找到了COOKIES行，就替换它
+                        updated_content = re.sub(pattern, new_cookies_line, content)
+                    else:
+                        # 如果没有找到COOKIES行，在LOGIN_TYPE行后添加
+                        login_type_pattern = r'(LOGIN_TYPE = .*?)\n'
+                        updated_content = re.sub(login_type_pattern, f'\1\n{new_cookies_line}\n', content)
+                    
+                    # 写回文件
+                    with open(config_path, 'w', encoding='utf-8') as file:
+                        file.write(updated_content)
+                    
+                    utils.logger.info(f"[DouYinLogin.save_cookies_to_config] Douyin cookies ({len(douyin_cookies)} items) saved to {config_path}")
+                else:
+                    utils.logger.error(f"[DouYinLogin.save_cookies_to_config] Config file not found: {config_path}")
+                    
+        except Exception as e:
+            utils.logger.error(f"[DouYinLogin.save_cookies_to_config] Failed to save cookies: {e}")
 
     async def login_by_cookies(self):
         utils.logger.info("[DouYinLogin.login_by_cookies] Begin login douyin by cookie ...")
